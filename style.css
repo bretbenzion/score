@@ -1,0 +1,52 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background: #fff;
+  color: #000;
+  font-family: Arial, sans-serif;
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+
+#view { position: relative; flex: 1; overflow: hidden; touch-action: none; contain: strict; }
+
+#page {
+  position: absolute; left: 0; top: 0;
+  transform-origin: 0 0;
+  background: #fff;
+  outline: 1px solid rgba(0, 0, 0, .15);
+  will-change: transform;
+  pointer-events: none;
+}
+#page[hidden] { display: none; }
+#page canvas { display: block; width: 100%; height: 100%; }
+
+#hi { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; pointer-events: none; }
+#hi canvas { position: absolute; display: block; }
+
+#ink, #wet { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+
+#count { height: 20px; line-height: 20px; font-size: 12px; text-align: center; }
+
+#bar { display: flex; height: 64px; border-top: 1px solid #000; }
+#bar button {
+  flex: 1;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 0;
+  background: #fff; color: #000;
+  font: inherit;
+  touch-action: manipulation;
+  cursor: pointer;
+}
+#bar .arrow { flex: 0 0 24%; }
+#bar svg { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#bar .arrow svg { width: 44px; height: 44px; stroke-width: 2; }
+#bar button[aria-pressed="true"], #bar button:active:not(:disabled) { background: #000; color: #fff; }
+#bar button:disabled { opacity: .25; cursor: default; }
