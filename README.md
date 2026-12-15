@@ -27,13 +27,20 @@ Run `node tools/build.mjs`. This updates the service worker's file list and cach
 
 To update PDF.js, run `npm i pdfjs-dist`, then `node tools/build.mjs node_modules/pdfjs-dist`.
 
-## Phase 1 (this version)
+## How it works
 
-- Single-page view that fits the page to the screen. The current page and 2 pages on each side are rendered and kept ready. All other pages are freed.
-- Pinch to zoom (up to 8×) and drag to pan with fingers. After zooming, the visible area is re-rendered at full resolution.
-- Pen mode: the pen draws in black with an even line width and mild smoothing. Fingers still zoom and pan.
-- Palm rejection: while the pen hovers near the screen, and for 350 ms after it leaves, all touch input is ignored. That includes the buttons. If a palm started a zoom or pan less than 0.6 s before the pen arrived, that zoom or pan is undone.
-- Works offline once loaded. Marks are kept in memory only for now. Saving, layers, eraser and undo come in phase 2.
+**Bar, left to right:** previous page, file menu, pen, eraser, undo, layers, go to page, next page.
+
+- **Pages:** the page is fitted to the screen. The current page and 2 pages on each side are rendered and kept ready, and all other pages are freed. Pinch to zoom (up to 8×) and drag to pan with fingers. After zooming, the visible area is re-rendered at full resolution.
+- **Pen:** tapping Pen selects layer 1 and shows it. The pen draws with an even line width and mild smoothing. Fingers still zoom and pan. Coming from the eraser keeps the current layer.
+- **Layers:** the layers button shows the current layer. Its panel has 3 layers, each with 6 colours, 3 widths and show/hide. Changing a colour or width restyles the existing marks on that layer. Tapping a layer number draws on that layer. Layer settings apply to all scores.
+- **Eraser:** removes whole strokes on the selected layer only. The pen's eraser end always erases.
+- **Undo:** use the undo button, a two-finger tap or Ctrl+Z. Undo works per page and lasts until the app closes.
+- **Palm rejection:** while the pen hovers near the screen, and for 350 ms after it leaves, touches on the page are ignored. If a palm started a zoom or pan less than 0.6 s before the pen arrived, that zoom or pan is undone. All buttons, including the page arrows, ignore touch while the pen is near and for 1 s after it leaves. A touch that began before the pen arrived is ignored too. Tapping a button with the pen still works.
+- **Files:** every opened PDF is copied into the app's storage, identified by its contents rather than its name. Annotations are saved per page, and the last page viewed is saved per score. On launch, the last score reopens at the last page. The app asks the browser to keep this storage permanently.
+- **File menu:** open file, then the stored scores with the most recent first and the open one in bold, then export annotations, import annotations and full screen. Tap a score to open it at its last page. The bin icon deletes a score's PDF copy and its annotations, after asking. Export writes a `.json` file. Import asks each time whether to merge or replace, and says so if the file was made for a different PDF. Merging skips strokes that are already present.
+- **Pedals:** Page Down, Right arrow, Down arrow and Space go to the next page. Page Up, Left arrow and Up arrow go to the previous page. Holding a key down repeats nothing.
+- **Screen:** the screen stays awake while a score is open.
 
 ## Tuning
 
@@ -42,7 +49,9 @@ The constants at the top of `app.js`:
 | Constant | Default | Effect |
 |---|---|---|
 | `SMOOTHING` | 0.45 | 0 = raw pen; higher = smoother but more lag |
-| `PEN_GRACE_MS` | 350 | How long touch stays ignored after the pen leaves |
+| `PEN_GRACE_MS` | 350 | How long touches on the page stay ignored after the pen leaves |
+| `BUTTON_LOCK_MS` | 1000 | How long buttons ignore touch after the pen leaves |
 | `PEN_TIMEOUT_MS` | 4000 | How long without any pen event before the pen counts as gone |
 | `PALM_REVERT_MS` | 600 | How recent a palm zoom or pan must be to get undone |
-| `INK.width` | 0.0024 | Line width as a fraction of the page width |
+| `ERASER_PX` | 9 | Eraser radius on screen |
+| `COLORS`, `WIDTHS` | | The colour set and the 3 line widths (fractions of the page width) |

@@ -24,17 +24,51 @@
     <button id="prev" class="arrow" aria-label="Previous page" disabled>
       <svg viewBox="0 0 24 24"><path d="M15 3 6 12l9 9"/></svg>
     </button>
-    <button id="open" aria-label="Open file">
+    <button id="open" aria-label="File">
       <svg viewBox="0 0 24 24"><path d="M3 5.5h6l2 2.5h10v11.5H3z"/></svg>
     </button>
-    <button id="pen" aria-label="Pen mode" aria-pressed="false" disabled>
+    <button id="pen" aria-label="Pen" aria-pressed="false" disabled>
       <svg viewBox="0 0 24 24"><path d="M4 20l1.2-4.6L15.8 4.8a1.6 1.6 0 0 1 2.3 0l1.1 1.1a1.6 1.6 0 0 1 0 2.3L8.6 18.8z M14 6.6l3.4 3.4"/></svg>
+    </button>
+    <button id="eraser" aria-label="Eraser" aria-pressed="false" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9 20h11 M3.8 14.6 13.6 4.8a1.8 1.8 0 0 1 2.5 0l3.1 3.1a1.8 1.8 0 0 1 0 2.5L9.6 20H8.4l-4.6-4.6a.6.6 0 0 1 0-.8z M8.6 9.8l5.6 5.6"/></svg>
+    </button>
+    <button id="undo" aria-label="Undo" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H10"/></svg>
+    </button>
+    <button id="layer" aria-label="Layers" disabled><span id="layer-n">1</span></button>
+    <button id="goto" aria-label="Go to page" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9.5 3.5 7.5 20.5 M16.5 3.5l-2 17 M4.5 9h16 M3.5 15h16"/></svg>
     </button>
     <button id="next" class="arrow" aria-label="Next page" disabled>
       <svg viewBox="0 0 24 24"><path d="M9 3l9 9-9 9"/></svg>
     </button>
   </nav>
+
+  <div id="menu" class="panel" hidden>
+    <button data-act="open">Open file</button>
+    <div id="scores"></div>
+    <button data-act="export" disabled>Export annotations</button>
+    <button data-act="import" disabled>Import annotations</button>
+    <button data-act="fullscreen">Full screen</button>
+  </div>
+  <div id="layers" class="panel" hidden></div>
+  <form id="goto-panel" class="panel" hidden>
+    <input id="goto-n" type="number" inputmode="numeric" min="1" enterkeyhint="go" aria-label="Page">
+    <span id="goto-total"></span>
+    <button>Go</button>
+  </form>
+
+  <dialog id="ask">
+    <form method="dialog">
+      <p id="ask-text"></p>
+      <p id="ask-note" hidden></p>
+      <div id="ask-buttons"></div>
+    </form>
+  </dialog>
+
   <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+  <input id="import-file" type="file" accept=".json,application/json" hidden>
 </div>
 </body>
 </html>
