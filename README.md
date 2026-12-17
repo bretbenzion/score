@@ -31,14 +31,16 @@ To update PDF.js, run `npm i pdfjs-dist`, then `node tools/build.mjs node_module
 
 **Bar, left to right:** previous page, file menu, pen, eraser, undo, layers, go to page, next page.
 
-- **Pages:** the page is fitted to the screen. The current page and 2 pages on each side are rendered and kept ready, and all other pages are freed. Pinch to zoom (up to 8×) and drag to pan with fingers. After zooming, the visible area is re-rendered at full resolution.
+- **Pages:** each page is shown cropped to its music. The crop removes white margins and any dark scanner edges, keeps a thin border, and always includes your annotations. Cropping enlarges a page by at most 1.6×, so a near-empty last page is not blown up. Pages are centred across and aligned to the top, with no frame around them. Cropping can be turned off in the File menu. The current page and 2 pages on each side are rendered and kept ready, and all other pages are freed. Pinch to zoom (up to 8×) and drag to pan with fingers. After zooming, the visible area is re-rendered at full resolution.
 - **Pen:** tapping Pen selects layer 1 and shows it. The pen draws with an even line width and mild smoothing. Fingers still zoom and pan. Coming from the eraser keeps the current layer.
 - **Layers:** the layers button shows the current layer. Its panel has 3 layers, each with 6 colours, 3 widths and show/hide. Changing a colour or width restyles the existing marks on that layer. Tapping a layer number draws on that layer. Layer settings apply to all scores.
 - **Eraser:** removes whole strokes on the selected layer only. The pen's eraser end always erases.
 - **Undo:** use the undo button, a two-finger tap or Ctrl+Z. Undo works per page and lasts until the app closes.
 - **Palm rejection:** while the pen hovers near the screen, and for 350 ms after it leaves, touches on the page are ignored. If a palm started a zoom or pan less than 0.6 s before the pen arrived, that zoom or pan is undone. All buttons, including the page arrows, ignore touch while the pen is near and for 1 s after it leaves. A touch that began before the pen arrived is ignored too. Tapping a button with the pen still works.
-- **Files:** every opened PDF is copied into the app's storage, identified by its contents rather than its name. Annotations are saved per page, and the last page viewed is saved per score. On launch, the last score reopens at the last page. The app asks the browser to keep this storage permanently.
-- **File menu:** open file, then the stored scores with the most recent first and the open one in bold, then export annotations, import annotations and full screen. Tap a score to open it at its last page. The bin icon deletes a score's PDF copy and its annotations, after asking. Export writes a `.json` file. Import asks each time whether to merge or replace, and says so if the file was made for a different PDF. Merging skips strokes that are already present.
+- **Library:** your own folder on the tablet is the library, chosen once from the File menu. Organise it in File Explorer: folders, names, moving and deleting are all yours, and the app shows what is there. Folders come first, then PDFs, both in natural order ("2" before "10"), so number prefixes control the order. Other file types and folders starting with "." are hidden. The installed app keeps access to the folder. If access is ever lost, the menu shows "Allow access to library folder".
+- **Annotations:** they are saved inside the library, in `.annotations/<fingerprint of the PDF>.json`, one file per score. They are tied to each PDF's contents, so renaming or moving a PDF keeps them. Windows shows the `.annotations` folder; leave it in place. On launch, the last score reopens at the last page viewed.
+- **File menu:** the library browser (tap a folder to enter it, the top row to go back up; the open score is bold), then export annotations, import annotations, crop margins on/off, full screen and change library folder. Export writes the same file format the library uses. Import asks each time whether to merge or replace, and says so if the file was made for a different PDF. Merging skips strokes that are already present.
+- **Upgrading from an earlier version:** when you choose the library, annotations kept inside the app are moved into it. PDF copies the app kept are written to a "From app storage" folder in your library, which you can then sort or delete.
 - **Pedals:** Page Down, Right arrow, Down arrow and Space go to the next page. Page Up, Left arrow and Up arrow go to the previous page. Holding a key down repeats nothing.
 - **Screen:** the screen stays awake while a score is open.
 
@@ -54,4 +56,7 @@ The constants at the top of `app.js`:
 | `PEN_TIMEOUT_MS` | 4000 | How long without any pen event before the pen counts as gone |
 | `PALM_REVERT_MS` | 600 | How recent a palm zoom or pan must be to get undone |
 | `ERASER_PX` | 9 | Eraser radius on screen |
+| `CROP_DARK` | 200 | How dark (0–255) a pixel must be to count as music when cropping |
+| `CROP_PAD` | 0.015 | White space kept around the music, as a fraction of the page width |
+| `MAX_CROP_GAIN` | 1.6 | The most cropping may enlarge a page |
 | `COLORS`, `WIDTHS` | | The colour set and the 3 line widths (fractions of the page width) |

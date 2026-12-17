@@ -31,7 +31,6 @@ button:focus { outline: none; }
   position: absolute; left: 0; top: 0;
   transform-origin: 0 0;
   background: #fff;
-  outline: 1px solid rgba(0, 0, 0, .15);
   will-change: transform;
   pointer-events: none;
 }
@@ -60,14 +59,14 @@ button:focus { outline: none; }
 #menu { display: flex; flex-direction: column; width: min(440px, 94vw); padding: 4px 0; }
 #menu button { height: 52px; padding: 0 20px; text-align: left; font-size: 17px; }
 
-#scores { max-height: 45vh; overflow-y: auto; touch-action: pan-y; border-top: 1px solid #000; border-bottom: 1px solid #000; }
-#scores:empty { display: none; }
-.score { display: flex; }
-.score + .score { border-top: 1px solid rgba(0, 0, 0, .15); }
-#menu .score-open { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#menu .score-open[aria-current="true"] { font-weight: bold; }
-#menu .score-del { flex: 0 0 56px; padding: 0; display: flex; align-items: center; justify-content: center; }
-.score-del svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#lib { max-height: 55vh; overflow-y: auto; touch-action: pan-y; border-bottom: 1px solid #000; }
+#lib:empty { display: none; }
+#menu #lib button { width: 100%; display: flex; align-items: center; gap: 14px; }
+#lib button + button { border-top: 1px solid rgba(0, 0, 0, .15); }
+#lib svg { flex: none; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#lib span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#lib .lib-up { font-weight: bold; }
+#lib .lib-file[aria-current="true"] { font-weight: bold; }
 
 #layers { padding: 6px 8px; }
 .row { display: flex; align-items: center; gap: 4px; height: 58px; }

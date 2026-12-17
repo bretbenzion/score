@@ -23,6 +23,11 @@ const PALM_REVERT_MS = 600;        // undo a zoom/pan a palm started this recent
 const ERASER_PX = 9;               // eraser radius on screen
 const TAP_MS = 350, TAP_SLOP = 12; // two-finger tap: max duration (ms) and movement (px)
 const UNDO_LIMIT = 200;            // undo steps kept per page
+// Margin cropping
+const CROP_SIZE = 500;             // px, longest side of the image used to find the music
+const CROP_DARK = 200;             // pixels darker than this (0-255) count as ink
+const CROP_PAD = 0.015;            // white space kept around the music, as a fraction of the page width
+const MAX_CROP_GAIN = 1.6;         // cropping enlarges a page by at most this much
 
 // Ink colours (a small fixed set) and line widths (fractions of the page width).
 const COLORS = ['#000000', '#e02020', '#1e5fd8', '#18963a', '#f08a00', '#8a3fc8'];
@@ -32,6 +37,8 @@ const DEFAULT_LAYERS = [
   { color: 1, width: 1, visible: true },
   { color: 2, width: 1, visible: true },
 ];
+const FORMAT = 'score-reader-annotations';
+const ANNOTATION_DIR = '.annotations';
 
 // ---- Elements --------------------------------------------------------------
 const $ = id => document.getElementById(id);
@@ -43,28 +50,20 @@ const btn = {
   prev: $('prev'), open: $('open'), pen: $('pen'), eraser: $('eraser'),
   undo: $('undo'), layer: $('layer'), goto: $('goto'), next: $('next'),
 };
-const menu = $('menu'), layersPanel = $('layers'), gotoPanel = $('goto-panel');
-const gotoInput = $('goto-n'), askDialog = $('ask');
-const fileInput = $('file'), importInput = $('import-file');
+const menu = $('menu'), libEl = $('lib'), layersPanel = $('layers'), gotoPanel = $('goto-panel');
+const gotoInput = $('goto-n'), askDialog = $('ask'), importInput = $('import-file');
+const menuItem = act => menu.querySelector(`[data-act="${act}"]`);
 
-// ---- Storage (IndexedDB) ---------------------------------------------------
-// files:  sha256 -> {name, blob}            copy of every opened PDF
-// scores: sha256 -> {hash, name, opened}    the list in the file menu
-// ink:    [sha256, page] -> {page, strokes}
-// meta:   'last' -> sha256, 'page:<sha256>' -> page, 'layers' -> layer settings
+// ---- App storage (IndexedDB): settings and handles only ---------------------
+// meta: 'library' -> folder handle, 'lastFile' -> file handle, 'lastDir' -> [folder names],
+//       'page:<sha256>' -> last page, 'layers' -> layer settings, 'crop' -> bool
+// files / scores / ink: used by earlier versions; moved into the library folder on first use
+// (PDF copies go to a "From app storage" folder there, annotations to .annotations).
 const db = await new Promise(resolve => {
   const req = indexedDB.open('score-reader', 2);
-  req.onupgradeneeded = e => {
-    const d = req.result, t = req.transaction;
-    for (const s of ['files', 'scores', 'ink', 'meta']) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s);
-    if (e.oldVersion === 1) {
-      // List scores stored by the previous version.
-      t.objectStore('files').openCursor().onsuccess = ev => {
-        const c = ev.target.result;
-        if (!c) return;
-        t.objectStore('scores').put({ hash: c.key, name: c.value.name, opened: 0 }, c.key);
-        c.continue();
-      };
+  req.onupgradeneeded = () => {
+    for (const s of ['files', 'scores', 'ink', 'meta']) {
+      if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s);
     }
   };
   req.onsuccess = () => resolve(req.result);
@@ -90,27 +89,46 @@ async function sha256(bytes) {
 
 // ---- State -----------------------------------------------------------------
 let doc = null, total = 0, cur = 0, loadId = 0;
-let score = null;                               // {hash, name}
+let score = null;                               // {hash, name, path}
+let library = null;                             // FileSystemDirectoryHandle
 let vw = 1, vh = 1, vx = 0, vy = 0, dpr = 1;   // view size/position in CSS px
-let z = 1, tx0 = 0, ty0 = 0;                    // zoom relative to fit; page offset in view
+let z = 1, tx0 = 0, ty0 = 0;                    // zoom relative to fit; screen position of the shown area
 const dims = new Map();    // page -> {w, h} in PDF points
+const crops = new Map();   // page -> {x, y, w, h} in points, or null for no crop
+const cropJobs = new Map();
 const pages = new Map();   // page -> Promise<PDFPageProxy>, only near the current page
 const cache = new Map();   // page -> {canvas, key}
-const ink = new Map();     // page -> [{layer, pts:[u,v,...]}] in page-width units
+const ink = new Map();     // page -> [{layer, pts:[u,v,...]}] in page-width units, from the page's top-left
 const undoStacks = new Map(); // page -> [{t:'add', s} | {t:'erase', items:[{s, i}]}]
 let rendering = null;      // {n, task}
 let tool = null;           // null | 'pen' | 'eraser'
 let layers = structuredClone(DEFAULT_LAYERS);
 let curLayer = 0;
+let cropOn = true;
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const fitOf = n => { const d = dims.get(n); return Math.min(vw / d.w, vh / d.h); };
-const pageScale = () => fitOf(cur) * z * dims.get(cur).w; // CSS px per page-width unit
-function baseKey(n) {
+
+// The part of page n that is shown: the cropped area, or the whole page.
+function box(n) {
   const d = dims.get(n);
+  return (cropOn && crops.get(n)) || { x: 0, y: 0, w: d.w, h: d.h };
+}
+function fitOf(n) {
+  const d = dims.get(n), b = box(n);
+  const f = Math.min(vw / b.w, vh / b.h);
+  return b.w < d.w || b.h < d.h ? Math.min(f, Math.min(vw / d.w, vh / d.h) * MAX_CROP_GAIN) : f;
+}
+const ready = n => dims.has(n) && (!cropOn || crops.has(n));
+function baseKey(n) {
+  const b = box(n);
   let s = fitOf(n) * dpr;
-  if (d.w * d.h * s * s > MAX_CANVAS_AREA) s = Math.sqrt(MAX_CANVAS_AREA / (d.w * d.h));
+  if (b.w * b.h * s * s > MAX_CANVAS_AREA) s = Math.sqrt(MAX_CANVAS_AREA / (b.w * b.h));
   return Math.round(s * 1e4) / 1e4;
+}
+// Ink coordinates -> screen: screen = origin + m * (u, v)
+function inkOrigin() {
+  const b = box(cur), S = fitOf(cur) * z;
+  return { m: S * dims.get(cur).w, ox: tx0 - S * b.x, oy: ty0 - S * b.y };
 }
 
 async function getPage(n) {
@@ -122,6 +140,75 @@ async function getPage(n) {
     dims.set(n, { w: v.width, h: v.height });
   }
   return page;
+}
+
+// Loads a page and, when cropping is on, finds its crop.
+async function ensure(n) {
+  const page = await getPage(n);
+  if (cropOn && !crops.has(n)) {
+    let job = cropJobs.get(n);
+    if (!job) {
+      job = detectCrop(n, page).catch(err => { console.warn(`Crop page ${n}:`, err); return null; });
+      cropJobs.set(n, job);
+    }
+    const c = await job;
+    if (cropJobs.get(n) === job) { crops.set(n, c); cropJobs.delete(n); }
+  }
+  return page;
+}
+
+// ---- Margin cropping -------------------------------------------------------
+// Renders a small image of the page and finds the rows/columns that contain ink.
+// Dark bands along the edges (scanner shadows) are ignored. Annotations are kept inside the crop.
+async function detectCrop(n, page) {
+  const d = dims.get(n);
+  const s = CROP_SIZE / Math.max(d.w, d.h);
+  const viewport = page.getViewport({ scale: s });
+  const W = Math.max(1, Math.floor(viewport.width)), H = Math.max(1, Math.floor(viewport.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  const px = ctx.getImageData(0, 0, W, H).data;
+  freeCanvas(canvas);
+  const dark = new Uint8Array(W * H);
+  for (let i = 0, j = 0; j < dark.length; i += 4, j++) {
+    dark[j] = (px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) / 1000 < CROP_DARK ? 1 : 0;
+  }
+  const cols = (y0, y1) => { const c = new Uint32Array(W); for (let y = y0; y < y1; y++) for (let x = 0, o = y * W; x < W; x++) c[x] += dark[o + x]; return c; };
+  const rows = (x0, x1) => { const r = new Uint32Array(H); for (let y = 0; y < H; y++) { let t = 0; for (let x = x0, o = y * W; x < x1; x++) t += dark[o + x]; r[y] = t; } return r; };
+  const trim = (counts, len, across) => {
+    const noise = Math.max(1, Math.round(across * 0.004)), band = Math.ceil(len * 0.06), border = across * 0.5;
+    const hasInk = i => counts[i] > noise && !((i < band || i >= len - band) && counts[i] > border);
+    let lo = 0;
+    while (lo < len && !hasInk(lo)) lo++;
+    if (lo === len) return null;
+    let hi = len - 1;
+    while (hi > lo && !hasInk(hi)) hi--;
+    return [lo, hi + 1];
+  };
+  let [x0, x1] = trim(cols(0, H), W, H) || [0, W];
+  const r = trim(rows(x0, x1), H, x1 - x0);
+  if (!r) return null;
+  const [y0, y1] = r;
+  const c = trim(cols(y0, y1), W, y1 - y0);
+  if (c) [x0, x1] = c;
+
+  // In points, padded, and grown to include any annotations on the page.
+  const pad = CROP_PAD * d.w;
+  let bx0 = x0 / s - pad, by0 = y0 / s - pad, bx1 = x1 / s + pad, by1 = y1 / s + pad;
+  const half = WIDTHS[WIDTHS.length - 1] * d.w / 2;
+  for (const st of ink.get(n) || []) {
+    for (let i = 0; i < st.pts.length; i += 2) {
+      const x = st.pts[i] * d.w, y = st.pts[i + 1] * d.w;
+      bx0 = Math.min(bx0, x - half); by0 = Math.min(by0, y - half);
+      bx1 = Math.max(bx1, x + half); by1 = Math.max(by1, y + half);
+    }
+  }
+  bx0 = Math.max(0, bx0); by0 = Math.max(0, by0);
+  bx1 = Math.min(d.w, bx1); by1 = Math.min(d.h, by1);
+  if (bx1 - bx0 > d.w * 0.98 && by1 - by0 > d.h * 0.98) return null;
+  return { x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 };
 }
 
 // ---- Base rendering: current page ± KEEP, everything else freed ------------
@@ -136,7 +223,7 @@ function wanted() {
 
 function nextNeeded() {
   for (const n of wanted()) {
-    if (!dims.has(n)) return n;
+    if (!ready(n)) return n;
     const e = cache.get(n);
     if (!e || e.key !== baseKey(n)) return n;
   }
@@ -150,7 +237,7 @@ function evict() {
     if (Math.abs(n - cur) > KEEP) { freeCanvas(e.canvas); cache.delete(n); }
   }
   for (const [n, p] of pages) {
-    if (Math.abs(n - cur) > KEEP && rendering?.n !== n) {
+    if (Math.abs(n - cur) > KEEP && rendering?.n !== n && !cropJobs.has(n)) {
       pages.delete(n);
       p.then(pg => pg.cleanup()).catch(() => {});
     }
@@ -180,22 +267,25 @@ async function pump() {
 async function renderBase(n, id) {
   let canvas = null;
   try {
-    const page = await getPage(n);
-    if (id !== loadId || Math.abs(n - cur) > KEEP) return;
-    const key = baseKey(n);
+    const page = await ensure(n);
+    if (id !== loadId || Math.abs(n - cur) > KEEP || !ready(n)) return;
+    const key = baseKey(n), b = box(n);
     if (cache.get(n)?.key === key) return;
-    const viewport = page.getViewport({ scale: key });
     canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
-    const task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport });
+    canvas.width = Math.max(1, Math.floor(b.w * key));
+    canvas.height = Math.max(1, Math.floor(b.h * key));
+    const task = page.render({
+      canvasContext: canvas.getContext('2d', { alpha: false }),
+      viewport: page.getViewport({ scale: key }),
+      transform: [1, 0, 0, 1, -b.x * key, -b.y * key],
+    });
     rendering = { n, task };
     try {
       await task.promise;
     } finally {
       if (rendering?.task === task) rendering = null;
     }
-    if (id !== loadId || Math.abs(n - cur) > KEEP) { freeCanvas(canvas); return; }
+    if (id !== loadId || Math.abs(n - cur) > KEEP || baseKey(n) !== key) { freeCanvas(canvas); return; }
     const old = cache.get(n);
     cache.set(n, { canvas, key });
     if (n === cur) { mountBase(); scheduleDetail(); }
@@ -206,6 +296,7 @@ async function renderBase(n, id) {
     console.error(`Page ${n}:`, err);
     // Keep a blank page so a broken page is not retried forever.
     if (!dims.has(n)) dims.set(n, { w: 612, h: 792 });
+    if (!crops.has(n)) crops.set(n, null);
     const blank = document.createElement('canvas');
     blank.width = blank.height = 1;
     cache.set(n, { canvas: blank, key: baseKey(n) });
@@ -214,11 +305,10 @@ async function renderBase(n, id) {
 }
 
 function mountBase() {
-  const d = dims.get(cur);
-  if (!d) return;
-  const f = fitOf(cur);
-  pageEl.style.width = d.w * f + 'px';
-  pageEl.style.height = d.h * f + 'px';
+  if (!ready(cur)) return;
+  const b = box(cur), f = fitOf(cur);
+  pageEl.style.width = b.w * f + 'px';
+  pageEl.style.height = b.h * f + 'px';
   const c = cache.get(cur)?.canvas;
   if (!c) pageEl.replaceChildren();
   else if (pageEl.firstChild !== c) pageEl.replaceChildren(c);
@@ -242,14 +332,14 @@ function scheduleDetail() {
 
 async function renderDetail() {
   if (!doc || touches.size || live || erasing) return; // retried when the gesture or stroke ends
-  const n = cur, d = dims.get(n), base = cache.get(n);
-  if (!d || !base) return;
-  const S = fitOf(n) * z;
+  const n = cur, base = cache.get(n);
+  if (!ready(n) || !base) return;
+  const b = box(n), S = fitOf(n) * z;
   if (S * dpr <= base.key * 1.05) { clearDetail(); return; }
   if (detail && detail.S === S && detail.tx === tx0 && detail.ty === ty0) return;
   const x0 = Math.floor(Math.max(0, tx0) * dpr) / dpr;
   const y0 = Math.floor(Math.max(0, ty0) * dpr) / dpr;
-  const x1 = Math.min(vw, tx0 + d.w * S), y1 = Math.min(vh, ty0 + d.h * S);
+  const x1 = Math.min(vw, tx0 + b.w * S), y1 = Math.min(vh, ty0 + b.h * S);
   if (x1 <= x0 || y1 <= y0) return;
   const id = loadId, snapTx = tx0, snapTy = ty0;
   const page = await getPage(n);
@@ -262,7 +352,7 @@ async function renderDetail() {
   const task = page.render({
     canvasContext: canvas.getContext('2d', { alpha: false }),
     viewport: page.getViewport({ scale: S * dpr }),
-    transform: [1, 0, 0, 1, -(x0 - tx0) * dpr, -(y0 - ty0) * dpr],
+    transform: [1, 0, 0, 1, (tx0 - x0 - S * b.x) * dpr, (ty0 - y0 - S * b.y) * dpr],
   });
   detailTask = task;
   try { await task.promise; } catch { freeCanvas(canvas); return; }
@@ -294,14 +384,14 @@ function requestDraw() { if (!raf) raf = requestAnimationFrame(draw); }
 
 function draw() {
   raf = 0;
-  if (dims.has(cur)) pageEl.style.transform = `translate(${tx0}px,${ty0}px) scale(${z})`;
+  if (ready(cur)) pageEl.style.transform = `translate(${tx0}px,${ty0}px) scale(${z})`;
   applyDetailTransform();
   drawInk();
 }
 
 function setInkTransform(ctx) {
-  const m = pageScale() * dpr;
-  ctx.setTransform(m, 0, 0, m, tx0 * dpr, ty0 * dpr);
+  const { m, ox, oy } = inkOrigin();
+  ctx.setTransform(m * dpr, 0, 0, m * dpr, ox * dpr, oy * dpr);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 }
@@ -330,7 +420,7 @@ function drawInk() {
   inkCtx.setTransform(1, 0, 0, 1, 0, 0);
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
   const strokes = ink.get(cur);
-  if (!strokes?.length || !dims.has(cur)) return;
+  if (!strokes?.length || !ready(cur)) return;
   setInkTransform(inkCtx);
   layers.forEach((L, i) => {
     if (!L.visible) return;
@@ -341,12 +431,12 @@ function drawInk() {
 }
 
 // ---- Placement -------------------------------------------------------------
+// Centred across, top-aligned when shorter than the screen.
 function clampPan() {
-  const d = dims.get(cur);
-  if (!d) return;
-  const S = fitOf(cur) * z, W = d.w * S, H = d.h * S;
+  if (!ready(cur)) return;
+  const b = box(cur), S = fitOf(cur) * z, W = b.w * S, H = b.h * S;
   tx0 = W <= vw ? (vw - W) / 2 : clamp(tx0, vw - W, 0);
-  ty0 = H <= vh ? (vh - H) / 2 : clamp(ty0, vh - H, 0);
+  ty0 = H <= vh ? 0 : clamp(ty0, vh - H, 0);
 }
 
 function zoomAt(px, py, nz) {
@@ -359,8 +449,6 @@ function zoomAt(px, py, nz) {
 }
 
 // ---- Navigation ------------------------------------------------------------
-let pageSaveTimer = 0;
-
 async function goTo(n) {
   if (!doc) return;
   n = clamp(n, 1, total);
@@ -372,11 +460,11 @@ async function goTo(n) {
   clearDetail();
   if (rendering && rendering.n !== cur && !cache.has(cur)) rendering.task.cancel();
   evict();
-  if (!dims.has(n)) {
+  if (!ready(n)) {
     pageEl.replaceChildren();
     drawInk();
     const id = loadId;
-    try { await getPage(n); } catch { dims.set(n, { w: 612, h: 792 }); }
+    try { await ensure(n); } catch { dims.set(n, { w: 612, h: 792 }); crops.set(n, null); }
     if (id !== loadId || cur !== n) return;
   }
   if (first) z = 1;
@@ -386,11 +474,11 @@ async function goTo(n) {
   draw();
   pump();
   scheduleDetail();
-  if (score) {
-    const key = 'page:' + score.hash;
-    clearTimeout(pageSaveTimer);
-    pageSaveTimer = setTimeout(() => setMeta(key, n), 300);
-  }
+  savePage();
+}
+
+function savePage() {
+  if (score && cur) setMeta('page:' + score.hash, cur);
 }
 
 function updateUI() {
@@ -403,117 +491,353 @@ function updateUI() {
   btn.eraser.setAttribute('aria-pressed', String(!!doc && tool === 'eraser'));
   $('layer-n').textContent = curLayer + 1;
   btn.layer.style.setProperty('--c', COLORS[layers[curLayer].color]);
-  for (const act of ['export', 'import']) menu.querySelector(`[data-act="${act}"]`).disabled = !doc;
+  menuItem('export').disabled = menuItem('import').disabled = !doc;
+  menuItem('crop').textContent = cropOn ? 'Crop margins: on' : 'Crop margins: off';
+  menuItem('library').hidden = !library;
   if (!layersPanel.hidden) buildLayersPanel();
 }
 
-// ---- Opening scores --------------------------------------------------------
-async function openFromFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const hash = await sha256(bytes);
-  if (score?.hash === hash) return;
-  const name = file.name;
+// ---- Library folder ----------------------------------------------------------
+// The user's own folder is the library. Annotations are saved inside it, in
+// .annotations/<sha256 of the PDF>.json, so renaming or moving a PDF keeps them.
+async function hasAccess(ask) {
+  if (!library) return false;
+  const opts = { mode: 'readwrite' };
   try {
-    const known = await tx('files', 'readonly', s => s.count(hash));
-    if (!known) await tx('files', 'readwrite', s => s.put({ name, blob: new Blob([bytes], { type: 'application/pdf' }) }, hash));
-    await markOpened(hash, name);
+    if (await library.queryPermission(opts) === 'granted') return true;
+    return ask && await library.requestPermission(opts) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+async function chooseLibrary() {
+  if (!window.showDirectoryPicker) { alert('This browser cannot open folders. Use Edge or Chrome.'); return; }
+  let handle;
+  try {
+    handle = await window.showDirectoryPicker({ id: 'score-library', mode: 'readwrite' });
+  } catch (err) {
+    if (err.name !== 'AbortError') { console.error(err); alert('This folder could not be opened.'); }
+    return;
+  }
+  library = handle;
+  browsePath = [];
+  if (score) score.path = null;
+  await setMeta('library', handle);
+  await migrateOldStorage();
+  if (score) await flushInk(true);
+  updateUI();
+}
+
+async function dirAt(path) {
+  let d = library;
+  for (const name of path) d = await d.getDirectoryHandle(name);
+  return d;
+}
+
+function serialize(name, hash, pagesMap) {
+  const out = {};
+  for (const [n, list] of [...pagesMap].sort((a, b) => a[0] - b[0])) {
+    if (list.length) out[n] = list.map(({ layer, pts }) => ({ layer, pts }));
+  }
+  return { format: FORMAT, version: 1, file: { name, sha256: hash }, pages: out };
+}
+
+const validStroke = s => s && Number.isInteger(s.layer) && s.layer >= 0 && s.layer < DEFAULT_LAYERS.length
+  && Array.isArray(s.pts) && s.pts.length >= 2 && s.pts.length % 2 === 0 && s.pts.every(Number.isFinite);
+
+// Annotation file contents -> Map(page -> strokes). maxPage drops pages that do not exist.
+function parsePages(data, maxPage = Infinity) {
+  const out = new Map();
+  if (data?.format !== FORMAT || !data.pages || typeof data.pages !== 'object') return null;
+  for (const [key, list] of Object.entries(data.pages)) {
+    const n = Number(key);
+    if (!Number.isInteger(n) || n < 1 || n > maxPage || !Array.isArray(list)) continue;
+    const strokes = list.filter(validStroke).map(s => ({ layer: s.layer, pts: s.pts.map(Number) }));
+    if (strokes.length) out.set(n, strokes);
+  }
+  return out;
+}
+
+function mergeInto(target, incoming) {
+  const sig = s => s.layer + ':' + s.pts.join(',');
+  for (const [n, list] of incoming) {
+    const strokes = target.get(n) || [];
+    const seen = new Set(strokes.map(sig));
+    for (const s of list) if (!seen.has(sig(s))) { strokes.push(s); seen.add(sig(s)); }
+    target.set(n, strokes);
+  }
+}
+
+async function readAnnotations(hash) {
+  try {
+    const dir = await library.getDirectoryHandle(ANNOTATION_DIR);
+    const file = await (await dir.getFileHandle(hash + '.json')).getFile();
+    return parsePages(JSON.parse(await file.text())) || new Map();
+  } catch (err) {
+    if (err.name !== 'NotFoundError') console.error('Reading annotations:', err);
+    return new Map();
+  }
+}
+
+async function writeAnnotations(hash, data) {
+  const empty = !Object.keys(data.pages).length;
+  const dir = await library.getDirectoryHandle(ANNOTATION_DIR, { create: !empty }).catch(err => {
+    if (err.name === 'NotFoundError') return null;
+    throw err;
+  });
+  if (!dir) return;
+  if (empty) {
+    await dir.removeEntry(hash + '.json').catch(() => {});
+    return;
+  }
+  const w = await (await dir.getFileHandle(hash + '.json', { create: true })).createWritable();
+  await w.write(JSON.stringify(data));
+  await w.close();
+}
+
+// Annotations saved by earlier versions inside the app are moved into the library once.
+async function migrateOldStorage() {
+  if (!db || !(await hasAccess(false))) return;
+  const old = new Map(); // hash -> Map(page -> strokes)
+  await new Promise(resolve => {
+    const t = db.transaction('ink', 'readonly');
+    t.objectStore('ink').openCursor().onsuccess = e => {
+      const c = e.target.result;
+      if (!c) return;
+      const [hash, page] = c.key;
+      if (!old.has(hash)) old.set(hash, new Map());
+      old.get(hash).set(page, c.value.strokes);
+      c.continue();
+    };
+    t.oncomplete = t.onerror = resolve;
+  });
+  try {
+    for (const [hash, pagesMap] of old) {
+      const merged = await readAnnotations(hash);
+      mergeInto(merged, pagesMap);
+      const name = (await tx('files', 'readonly', s => s.get(hash)).catch(() => null))?.name || '';
+      await writeAnnotations(hash, serialize(name, hash, merged));
+    }
+    // PDF copies kept by earlier versions are written into the library before they are removed.
+    const copies = await tx('files', 'readonly', s => s.getAll()).catch(() => []) || [];
+    if (copies.length) {
+      const dir = await library.getDirectoryHandle('From app storage', { create: true });
+      for (const { name, blob } of copies) {
+        const exists = await dir.getFileHandle(name).then(() => true, () => false);
+        if (exists) continue;
+        const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        await w.write(blob);
+        await w.close();
+      }
+    }
+    for (const s of ['ink', 'files', 'scores']) await tx(s, 'readwrite', st => st.clear());
+    await tx('meta', 'readwrite', s => s.delete('last'));
+  } catch (err) {
+    console.error('Moving annotations into the library:', err);
+  }
+}
+
+// ---- File menu: library browser and actions --------------------------------
+let browsePath = null;
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const ICON = {
+  up: '<svg viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></svg>',
+  dir: '<svg viewBox="0 0 24 24"><path d="M3 5.5h6l2 2.5h10v11.5H3z"/></svg>',
+  file: '<svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z M14 3v4h4"/></svg>',
+};
+const samePath = (a, b) => !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]);
+
+function libButton(cls, icon, text, data) {
+  const b = document.createElement('button');
+  b.className = cls;
+  if (data !== undefined) b.dataset.name = data;
+  b.innerHTML = icon;
+  const span = document.createElement('span');
+  span.textContent = text;
+  b.append(span);
+  return b;
+}
+
+async function renderLibrary() {
+  if (!library) { libEl.replaceChildren(libButton('lib-choose', '', 'Choose library folder')); return; }
+  if (!(await hasAccess(false))) { libEl.replaceChildren(libButton('lib-allow', '', 'Allow access to library folder')); return; }
+  let path = browsePath ?? score?.path ?? (await getMeta('lastDir')) ?? [];
+  let dir;
+  try { dir = await dirAt(path); } catch { path = []; dir = library; }
+  browsePath = path;
+  const dirs = [], files = [];
+  try {
+    for await (const [name, h] of dir.entries()) {
+      if (name.startsWith('.')) continue;
+      if (h.kind === 'directory') dirs.push(name);
+      else if (/\.pdf$/i.test(name)) files.push(name);
+    }
   } catch (err) {
     console.error(err);
-    alert('Not enough storage to keep a copy of this file.');
   }
-  navigator.storage?.persist?.().catch(() => {});
-  await openPdf(bytes, { hash, name, page: (await getMeta('page:' + hash)) || 1 });
+  dirs.sort(collator.compare);
+  files.sort(collator.compare);
+  const rows = [];
+  if (path.length) rows.push(libButton('lib-up', ICON.up, path[path.length - 1]));
+  for (const name of dirs) rows.push(libButton('lib-dir', ICON.dir, name, name));
+  for (const name of files) {
+    const b = libButton('lib-file', ICON.file, name.replace(/\.pdf$/i, ''), name);
+    if (score && samePath(score.path, path) && score.name === name) b.setAttribute('aria-current', 'true');
+    rows.push(b);
+  }
+  libEl.replaceChildren(...rows);
+  libEl.scrollTop = 0;
 }
 
-async function markOpened(hash, name) {
-  await tx('scores', 'readwrite', s => s.put({ hash, name, opened: Date.now() }, hash));
-  await setMeta('last', hash);
-}
+btn.open.addEventListener('click', async () => {
+  if (openPanel === menu) { closePanel(); return; }
+  updateFullscreenLabel();
+  updateUI();
+  await renderLibrary();
+  togglePanel(menu, btn.open);
+});
 
-async function openStored(hash) {
-  if (score?.hash === hash) return;
-  const rec = await tx('files', 'readonly', s => s.get(hash)).catch(() => null);
-  if (!rec) return;
-  await markOpened(hash, rec.name).catch(console.error);
-  const page = (await getMeta('page:' + hash)) || 1;
-  await openPdf(new Uint8Array(await rec.blob.arrayBuffer()), { hash, name: rec.name, page });
+menu.addEventListener('click', async e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.classList.contains('lib-choose')) { await chooseLibrary(); renderLibrary(); return; }
+  if (b.classList.contains('lib-allow')) {
+    if (await hasAccess(true)) {
+      await migrateOldStorage();
+      await renderLibrary();
+      if (!doc) restoreLast();
+    }
+    return;
+  }
+  if (b.classList.contains('lib-up')) { browsePath = browsePath.slice(0, -1); renderLibrary(); return; }
+  if (b.classList.contains('lib-dir')) { browsePath = [...browsePath, b.dataset.name]; renderLibrary(); return; }
+  if (b.classList.contains('lib-file')) {
+    closePanel();
+    const path = browsePath;
+    try {
+      await openHandle(await (await dirAt(path)).getFileHandle(b.dataset.name), path);
+    } catch (err) {
+      console.error(err);
+      alert('This file could not be opened.');
+    }
+    return;
+  }
+  const act = b.dataset.act;
+  if (act === 'library') { await chooseLibrary(); renderLibrary(); return; }
+  closePanel();
+  if (act === 'export') exportInk();
+  else if (act === 'import') importInput.click();
+  else if (act === 'crop') setCrop(!cropOn);
+  else if (act === 'fullscreen') toggleFullscreen();
+});
+
+// ---- Opening scores --------------------------------------------------------
+async function openHandle(handle, path) {
+  const file = await handle.getFile();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const hash = await sha256(bytes);
+  if (score?.hash === hash) { score.path = path; return; }
+  const [saved, page] = await Promise.all([readAnnotations(hash), getMeta('page:' + hash)]);
+  setMeta('lastFile', handle);
+  setMeta('lastDir', path);
+  await openPdf(bytes, { hash, name: file.name, path, page: page || 1, ink: saved });
 }
 
 async function restoreLast() {
-  const hash = await getMeta('last');
-  if (hash) await openStored(hash);
+  if (!library || !(await hasAccess(false))) return;
+  const [handle, path] = await Promise.all([getMeta('lastFile'), getMeta('lastDir')]);
+  if (!handle) return;
+  try {
+    await openHandle(handle, path || []);
+  } catch (err) {
+    console.warn('The last score was moved or deleted:', err);
+  }
 }
 
-// Closes the current score. With discard, unsaved changes are dropped (the score is being deleted).
-async function closeScore(discard) {
+async function closeScore() {
   const id = ++loadId;
-  if (discard) {
-    live = erasing = null;
-    drawLive();
-    dirty.clear();
-    clearTimeout(inkSaveTimer);
-    clearTimeout(pageSaveTimer);
-  } else {
-    finishPenAction();
-    await flushInk();
-  }
+  savePage();
+  finishPenAction();
+  await flushInk();
   clearDetail();
   rendering?.task.cancel();
   for (const e of cache.values()) freeCanvas(e.canvas);
-  cache.clear(); pages.clear(); dims.clear(); ink.clear(); undoStacks.clear();
+  cache.clear(); pages.clear(); dims.clear(); crops.clear(); cropJobs.clear(); ink.clear(); undoStacks.clear();
   pageEl.replaceChildren();
   pageEl.hidden = true;
   const old = doc;
   doc = null; total = 0; cur = 0; score = null;
   updateUI(); draw();
   old?.loadingTask.destroy().catch(() => {});
-  wakeLock?.release().catch(() => {});
   return id;
 }
 
 async function openPdf(data, info) {
-  const id = await closeScore(false);
+  const id = await closeScore();
   if (id !== loadId) return;
   // Character maps are served by the service worker; on a first visit, give it a moment to start.
   if ('serviceWorker' in navigator) await Promise.race([navigator.serviceWorker.ready, new Promise(r => setTimeout(r, 3000))]);
-  const [d, records] = await Promise.all([
-    pdfjs.getDocument({ ...DOC_OPTIONS, data }).promise,
-    tx('ink', 'readonly', s => s.getAll(IDBKeyRange.bound([info.hash, 0], [info.hash, Infinity]))).catch(() => []),
-  ]);
+  const d = await pdfjs.getDocument({ ...DOC_OPTIONS, data }).promise;
   if (id !== loadId) { d.loadingTask.destroy().catch(() => {}); return; }
-  for (const r of records || []) ink.set(r.page, r.strokes);
+  for (const [n, list] of info.ink) if (n <= d.numPages) ink.set(n, list);
   doc = d;
   total = d.numPages;
-  score = { hash: info.hash, name: info.name };
+  score = { hash: info.hash, name: info.name, path: info.path };
   await goTo(clamp(info.page || 1, 1, total));
   keepAwake();
 }
 
 // ---- Saving annotations ----------------------------------------------------
-const dirty = new Set();
-let inkSaveTimer = 0;
+let inkDirty = false, inkSaveTimer = 0, writeChain = Promise.resolve(), saveWarned = false;
 
-function markDirty(n) {
-  dirty.add(n);
+function markDirty() {
+  inkDirty = true;
   clearTimeout(inkSaveTimer);
-  inkSaveTimer = setTimeout(flushInk, 400);
+  inkSaveTimer = setTimeout(flushInk, 600);
 }
 
-async function flushInk() {
+function flushInk(force) {
   clearTimeout(inkSaveTimer);
-  if (!score || !dirty.size) return;
-  const hash = score.hash, list = [...dirty];
-  dirty.clear();
-  const records = list.map(n => [n, (ink.get(n) || []).map(({ layer, pts }) => ({ layer, pts }))]);
-  await tx('ink', 'readwrite', s => {
-    for (const [n, strokes] of records) {
-      if (strokes.length) s.put({ page: n, strokes }, [hash, n]);
-      else s.delete([hash, n]);
-    }
-  }).catch(console.error);
+  if (!score || !(inkDirty || force)) return writeChain;
+  inkDirty = false;
+  const data = serialize(score.name, score.hash, ink);
+  writeChain = writeChain
+    .then(async () => {
+      if (!(await hasAccess(false))) throw new Error('No access to the library folder');
+      await writeAnnotations(data.file.sha256, data);
+    })
+    .catch(err => {
+      console.error('Saving annotations:', err);
+      if (!saveWarned) { saveWarned = true; alert('Annotations could not be saved to the library folder.'); }
+    });
+  return writeChain;
 }
 
 function saveLayers() { setMeta('layers', layers); }
+
+// ---- Cropping on/off ---------------------------------------------------------
+function setCrop(on) {
+  cropOn = on;
+  setMeta('crop', on);
+  updateUI();
+  if (!doc) return;
+  finishPenAction();
+  clearDetail();
+  rendering?.task.cancel();
+  for (const e of cache.values()) freeCanvas(e.canvas);
+  cache.clear();
+  z = 1;
+  const id = loadId, n = cur;
+  ensure(n).then(() => {
+    if (id !== loadId || n !== cur) return;
+    ty0 = 0;
+    clampPan();
+    mountBase();
+    draw();
+    pump();
+  }).catch(console.error);
+}
 
 // ---- Undo ------------------------------------------------------------------
 function pushUndo(n, action) {
@@ -536,7 +860,7 @@ function undo() {
     for (let k = action.items.length - 1; k >= 0; k--) strokes.splice(action.items[k].i, 0, action.items[k].s);
   }
   ink.set(cur, strokes);
-  markDirty(cur);
+  markDirty();
   drawInk();
   updateUI();
 }
@@ -553,7 +877,7 @@ function layout() {
     c.width = Math.round(vw * dpr);
     c.height = Math.round(vh * dpr);
   }
-  if (changed && doc && dims.has(cur)) {
+  if (changed && doc && ready(cur)) {
     clearDetail();
     z = 1;
     clampPan();
@@ -639,7 +963,7 @@ function rebase() {
 
 function gestureMove() {
   const [a, b] = touches.values();
-  if (!a || !gesture || !dims.has(cur)) return;
+  if (!a || !gesture || !ready(cur)) return;
   const cx = b ? (a.x + b.x) / 2 : a.x, cy = b ? (a.y + b.y) / 2 : a.y;
   const g = gesture;
   const nz = b && g.d > 0 ? clamp(g.z * Math.hypot(a.x - b.x, a.y - b.y) / g.d, 1, MAX_ZOOM) : g.z;
@@ -694,22 +1018,22 @@ function dropTouches() {
 let live = null;
 const RAW = 'onpointerrawupdate' in window; // lowest-latency pen events (Chromium)
 
-const toPage = (cx, cy, m) => [(cx - vx - tx0) / m, (cy - vy - ty0) / m];
+const toPage = (cx, cy, o) => [(cx - vx - o.ox) / o.m, (cy - vy - o.oy) / o.m];
 
 function startStroke(e) {
-  if (!dims.has(cur)) return;
+  if (!ready(cur)) return;
   view.setPointerCapture(e.pointerId);
   clearTimeout(detailTimer);
   if (!layers[curLayer].visible) { layers[curLayer].visible = true; saveLayers(); drawInk(); }
-  const m = pageScale();
-  const [u, v] = toPage(e.clientX, e.clientY, m);
-  live = { id: e.pointerId, n: cur, layer: curLayer, m, eps: 0.35 / m, pts: [u, v], sx: u, sy: v, rx: u, ry: v };
+  const o = inkOrigin();
+  const [u, v] = toPage(e.clientX, e.clientY, o);
+  live = { id: e.pointerId, n: cur, layer: curLayer, o, eps: 0.35 / o.m, pts: [u, v], sx: u, sy: v, rx: u, ry: v };
   drawLive();
 }
 
 function addPoint(cx, cy) {
   const L = live;
-  const [u, v] = toPage(cx, cy, L.m);
+  const [u, v] = toPage(cx, cy, L.o);
   L.rx = u; L.ry = v;
   L.sx += (u - L.sx) * (1 - SMOOTHING);
   L.sy += (v - L.sy) * (1 - SMOOTHING);
@@ -749,7 +1073,7 @@ function commitStroke() {
   if (!list) ink.set(L.n, list = []);
   list.push(s);
   pushUndo(L.n, { t: 'add', s });
-  markDirty(L.n);
+  markDirty();
   if (L.n === cur) drawInk();
   clearWetSoon();
   scheduleDetail();
@@ -793,12 +1117,12 @@ function hits(s, x, y, r) {
 }
 
 function startErase(e) {
-  if (!dims.has(cur)) return;
+  if (!ready(cur)) return;
   view.setPointerCapture(e.pointerId);
   clearTimeout(detailTimer);
-  const m = pageScale();
-  const [u, v] = toPage(e.clientX, e.clientY, m);
-  erasing = { id: e.pointerId, n: cur, m, u, v, cx: e.clientX, cy: e.clientY, items: [] };
+  const o = inkOrigin();
+  const [u, v] = toPage(e.clientX, e.clientY, o);
+  erasing = { id: e.pointerId, n: cur, o, u, v, cx: e.clientX, cy: e.clientY, items: [] };
   eraseAt(u, v);
   drawLive();
 }
@@ -807,7 +1131,7 @@ function eraseAt(u, v) {
   const E = erasing;
   const strokes = ink.get(E.n);
   if (!strokes?.length || !layers[curLayer].visible) return;
-  const r = ERASER_PX / E.m + WIDTHS[layers[curLayer].width] / 2;
+  const r = ERASER_PX / E.o.m + WIDTHS[layers[curLayer].width] / 2;
   // Check along the movement so fast swipes do not skip strokes.
   const steps = Math.max(1, Math.ceil(Math.hypot(u - E.u, v - E.v) / (r / 2)));
   let changed = false;
@@ -829,7 +1153,7 @@ function eraseAt(u, v) {
 function endErase() {
   const E = erasing;
   erasing = null;
-  if (E.items.length) { pushUndo(E.n, { t: 'erase', items: E.items }); markDirty(E.n); }
+  if (E.items.length) { pushUndo(E.n, { t: 'erase', items: E.items }); markDirty(); }
   clearWetSoon();
   scheduleDetail();
 }
@@ -842,7 +1166,7 @@ function penMove(e) {
   if (live) {
     for (const c of events) addPoint(c.clientX, c.clientY);
   } else {
-    for (const c of events) eraseAt(...toPage(c.clientX, c.clientY, erasing.m));
+    for (const c of events) eraseAt(...toPage(c.clientX, c.clientY, erasing.o));
     erasing.cx = e.clientX; erasing.cy = e.clientY;
   }
   drawLive();
@@ -896,7 +1220,7 @@ for (const type of ['pointerup', 'pointercancel']) {
 
 view.addEventListener('wheel', e => {
   e.preventDefault();
-  if (!doc || live || erasing || !dims.has(cur)) return;
+  if (!doc || live || erasing || !ready(cur)) return;
   if (e.ctrlKey) zoomAt(e.clientX - vx, e.clientY - vy, z * Math.exp(-e.deltaY * 0.01));
   else { tx0 -= e.deltaX; ty0 -= e.deltaY; clampPan(); }
   requestDraw();
@@ -932,74 +1256,6 @@ window.addEventListener('pointerdown', e => {
   closePanel();
   if (view.contains(e.target)) e.stopPropagation();
 }, true);
-
-// File menu: open, stored scores (most recent first), export, import, full screen
-const scoreList = $('scores');
-const TRASH = '<svg viewBox="0 0 24 24"><path d="M4 7h16 M9 7V4.5h6V7 M6.5 7l1 13h9l1-13 M10 11v5.5 M14 11v5.5"/></svg>';
-
-async function renderScoreList() {
-  const list = ((await tx('scores', 'readonly', s => s.getAll()).catch(() => [])) || [])
-    .sort((a, b) => b.opened - a.opened);
-  scoreList.replaceChildren(...list.map(rec => {
-    const row = document.createElement('div');
-    row.className = 'score';
-    const open = document.createElement('button');
-    open.className = 'score-open';
-    open.dataset.hash = rec.hash;
-    open.textContent = rec.name;
-    if (rec.hash === score?.hash) open.setAttribute('aria-current', 'true');
-    const del = document.createElement('button');
-    del.className = 'score-del';
-    del.dataset.hash = rec.hash;
-    del.setAttribute('aria-label', 'Delete');
-    del.innerHTML = TRASH;
-    row.append(open, del);
-    return row;
-  }));
-}
-
-btn.open.addEventListener('click', async () => {
-  if (openPanel === menu) { closePanel(); return; }
-  updateFullscreenLabel();
-  await renderScoreList();
-  togglePanel(menu, btn.open);
-});
-
-menu.addEventListener('click', e => {
-  const b = e.target.closest('button');
-  if (!b) return;
-  if (b.classList.contains('score-del')) { deleteScore(b.dataset.hash); return; }
-  closePanel();
-  if (b.classList.contains('score-open')) {
-    openStored(b.dataset.hash).catch(err => { console.error(err); alert('This file could not be opened.'); });
-    return;
-  }
-  const act = b.dataset.act;
-  if (act === 'open') fileInput.click();
-  else if (act === 'export') exportInk();
-  else if (act === 'import') importInput.click();
-  else if (act === 'fullscreen') toggleFullscreen();
-});
-
-async function deleteScore(hash) {
-  const rec = await tx('scores', 'readonly', s => s.get(hash)).catch(() => null);
-  const choice = await ask(`Delete “${rec?.name ?? 'this score'}” and its annotations?`, '', [['delete', 'Delete'], ['cancel', 'Cancel']]);
-  if (choice !== 'delete') return;
-  if (score?.hash === hash) await closeScore(true);
-  if (db) {
-    await new Promise(resolve => {
-      const t = db.transaction(['files', 'scores', 'ink', 'meta'], 'readwrite');
-      t.objectStore('files').delete(hash);
-      t.objectStore('scores').delete(hash);
-      t.objectStore('ink').delete(IDBKeyRange.bound([hash, 0], [hash, Infinity]));
-      const meta = t.objectStore('meta');
-      meta.delete('page:' + hash);
-      meta.get('last').onsuccess = ev => { if (ev.target.result === hash) meta.delete('last'); };
-      t.oncomplete = t.onerror = t.onabort = resolve;
-    });
-  }
-  await renderScoreList();
-}
 
 // Layers
 const EYE = '<svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>';
@@ -1079,30 +1335,11 @@ btn.eraser.addEventListener('click', () => {
   updateUI();
 });
 
-fileInput.addEventListener('change', async () => {
-  const f = fileInput.files[0];
-  fileInput.value = '';
-  if (!f) return;
-  try {
-    await openFromFile(f);
-  } catch (err) {
-    console.error(err);
-    alert('This file could not be opened.');
-  }
-});
-
 // ---- Export / import -------------------------------------------------------
-const FORMAT = 'score-reader-annotations';
-
 async function exportInk() {
   if (!score) return;
   finishPenAction();
-  await flushInk();
-  const out = {};
-  for (const [n, list] of [...ink].sort((a, b) => a[0] - b[0])) {
-    if (list.length) out[n] = list.map(({ layer, pts }) => ({ layer, pts }));
-  }
-  const text = JSON.stringify({ format: FORMAT, version: 1, file: { name: score.name, sha256: score.hash }, pages: out });
+  const text = JSON.stringify(serialize(score.name, score.hash, ink));
   const name = score.name.replace(/\.pdf$/i, '') + ' annotations.json';
   if (window.showSaveFilePicker) {
     try {
@@ -1121,9 +1358,6 @@ async function exportInk() {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
-
-const validStroke = s => s && Number.isInteger(s.layer) && s.layer >= 0 && s.layer < layers.length
-  && Array.isArray(s.pts) && s.pts.length >= 2 && s.pts.length % 2 === 0 && s.pts.every(Number.isFinite);
 
 // Small modal question; resolves to the value of the button pressed ('cancel' on Escape).
 function ask(text, note, buttons) {
@@ -1144,33 +1378,17 @@ function ask(text, note, buttons) {
 async function importInk(file) {
   let data;
   try { data = JSON.parse(await file.text()); } catch { data = null; }
-  if (data?.format !== FORMAT || !data.pages || typeof data.pages !== 'object') {
-    alert('This is not an annotations file.');
-    return;
-  }
+  const incoming = score && parsePages(data, total);
+  if (!incoming) { alert('This is not an annotations file.'); return; }
   const otherFile = !!data.file?.sha256 && data.file.sha256 !== score.hash;
   const choice = await ask('Import annotations', otherFile ? 'These were made for a different file.' : '',
     [['merge', 'Merge'], ['replace', 'Replace'], ['cancel', 'Cancel']]);
   if (choice !== 'merge' && choice !== 'replace' || !score) return;
   finishPenAction();
-  if (choice === 'replace') {
-    for (const n of ink.keys()) dirty.add(n);
-    ink.clear();
-  }
-  const sig = s => s.layer + ':' + s.pts.join(',');
-  for (const [key, list] of Object.entries(data.pages)) {
-    const n = Number(key);
-    if (!Number.isInteger(n) || n < 1 || n > total || !Array.isArray(list)) continue;
-    const strokes = ink.get(n) || [];
-    const seen = new Set(strokes.map(sig));
-    for (const s of list.filter(validStroke)) {
-      const t = { layer: s.layer, pts: s.pts.map(Number) };
-      if (!seen.has(sig(t))) { strokes.push(t); seen.add(sig(t)); }
-    }
-    ink.set(n, strokes);
-    dirty.add(n);
-  }
+  if (choice === 'replace') ink.clear();
+  mergeInto(ink, incoming);
   undoStacks.clear();
+  markDirty();
   await flushInk();
   drawInk();
   updateUI();
@@ -1196,10 +1414,9 @@ window.addEventListener('keydown', e => {
 });
 
 // ---- Full screen and screen wake lock --------------------------------------
-const fullscreenItem = menu.querySelector('[data-act="fullscreen"]');
-if (!document.fullscreenEnabled) fullscreenItem.hidden = true;
+if (!document.fullscreenEnabled) menuItem('fullscreen').hidden = true;
 function updateFullscreenLabel() {
-  fullscreenItem.textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
+  menuItem('fullscreen').textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
 }
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -1217,25 +1434,28 @@ async function keepAwake() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') keepAwake();
-  else { finishPenAction(); flushInk(); }
+  else { finishPenAction(); flushInk(); savePage(); }
 });
-window.addEventListener('pagehide', () => { finishPenAction(); flushInk(); });
+window.addEventListener('pagehide', () => { finishPenAction(); flushInk(); savePage(); });
 
 // ---- Start -----------------------------------------------------------------
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js');
 navigator.storage?.persisted?.().then(p => { if (!p) navigator.storage.persist().catch(() => {}); });
-const savedLayers = await getMeta('layers');
+const [savedLayers, savedCrop, savedLibrary] = await Promise.all([getMeta('layers'), getMeta('crop'), getMeta('library')]);
 if (Array.isArray(savedLayers) && savedLayers.length === DEFAULT_LAYERS.length) layers = savedLayers;
+if (typeof savedCrop === 'boolean') cropOn = savedCrop;
+library = savedLibrary || null;
 updateUI();
-restoreLast().catch(err => console.error('Could not reopen the last score:', err));
+migrateOldStorage().then(restoreLast).catch(err => console.error('Could not reopen the last score:', err));
 
 // Exposed for testing in the browser console.
 window.scoreReader = {
   goTo, undo,
   state: () => ({
-    cur, total, z, tx: tx0, ty: ty0, tool, curLayer, penNear, score: score?.name,
+    cur, total, z, tx: tx0, ty: ty0, tool, curLayer, penNear, score: score?.name, path: score?.path,
     cached: [...cache.keys()].sort((a, b) => a - b),
     strokes: (ink.get(cur) || []).map(s => s.layer),
-    detail: !!detail, layers: structuredClone(layers),
+    detail: !!detail, layers: structuredClone(layers), cropOn,
+    crop: ready(cur) ? box(cur) : null, dims: dims.get(cur) || null,
   }),
 };

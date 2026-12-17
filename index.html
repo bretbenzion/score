@@ -46,11 +46,12 @@
   </nav>
 
   <div id="menu" class="panel" hidden>
-    <button data-act="open">Open file</button>
-    <div id="scores"></div>
+    <div id="lib"></div>
     <button data-act="export" disabled>Export annotations</button>
     <button data-act="import" disabled>Import annotations</button>
+    <button data-act="crop">Crop margins: on</button>
     <button data-act="fullscreen">Full screen</button>
+    <button data-act="library" hidden>Change library folder</button>
   </div>
   <div id="layers" class="panel" hidden></div>
   <form id="goto-panel" class="panel" hidden>
@@ -67,7 +68,6 @@
     </form>
   </dialog>
 
-  <input id="file" type="file" accept="application/pdf,.pdf" hidden>
   <input id="import-file" type="file" accept=".json,application/json" hidden>
 </div>
 </body>
